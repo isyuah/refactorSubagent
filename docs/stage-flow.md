@@ -37,6 +37,9 @@ workflows 阶段）：在 HEAD 的 detached 临时 worktree 上注入辅助材�
 源码调查已合入 test-writer 的同一会话，不再创建 `verification-scout` 子角色。自动编写会话必须提交
 本次结构化验证计划，再编写具体用例。build-writer 仍是子角色；两个编写角色暂时无 Bash，
 实际编译和运行由 verify 阶段的宿主执行。
+refactor 的默认会话还会加载宿主提供的 `c-refactor-techniques` 技能：提示词要求改 C 代码前读取
+`.claude/plugins/c-refactor/skills/c-refactor-techniques/SKILL.md`，`Skill` 工具由宿主补进 SDK 的
+严格工具列表；技能只提供行为保持技巧知识，不增加文件或进程权限。
 `presetWorkflowsStage` 不经过 AI 会话，也不要求这份计划。职责与报告路径见 [验证方式与辅助材料](verification-strategies.md)。
 
 `runStageFlowResume` 复用仍有效的检查点时，同样转发 `onProgress` 和 `configuration`，

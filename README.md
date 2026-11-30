@@ -11,6 +11,7 @@
 refactorSubagent/
 ├─ src/                     harness 本体（状态机、阶段、能力代理、配置）
 ├─ shared/                  宿主与测试集共用的进程生命周期管理
+├─ .claude/plugins/         宿主加载的 agent 技能（workflow-spec、c-refactor）
 ├─ scripts/cli.ts           命令行入口（run / tests / preflight / workflow / limits / config）
 ├─ tests/                   harness 单元与离线 e2e 测试（bun test）
 ├─ docs/                    设计文档（stage-flow、limits、roadmap…）

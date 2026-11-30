@@ -200,7 +200,8 @@ examples/trim-app/               C 基线项目 + safe/broken 变体
 ```
 
 > 补注：上表为摘要，未逐文件展开；`src/cli/tui/`（OpenTUI 工作台）、`src/runtime/feedback/`、
-> `src/runtime/stage-resume.ts`、`src/agents/verification-*.ts`、`workflow-repair.ts` 等也是当前目录的一部分。
+> `src/runtime/stage-resume.ts`、`src/agents/verification-*.ts`、`workflow-repair.ts`、
+> `.claude/plugins/`（workflow-spec 与 c-refactor 技能）等也是当前目录的一部分。
 
 Workflow 层遵循 core / app 分离：`registry` / `build-workflow` / `test-workflow` / `runner` / `capabilities` 等是无 AI、可独立单测的模块；`stage-flow.ts` 只做编排（阶段契约 + 组合器），阶段实现可替换（AI 会话 / 预置文件），配置到阶段的翻译在 `config/pipeline.ts`。
 
@@ -341,7 +342,9 @@ Bash/WebFetch，因此 `DriverOptions.allowedTools` 是必填参数，漏传会�
 |---|---|---|
 | test-writer | `TEST_WRITER_AGENT_TOOLS`：Read / Glob / Grep / Write / Edit / Task；另有显式 MCP 工具 | 结构化验证计划 + TestWorkflow 源 + `declareDependency` 声明集 |
 | build-writer（经 Task 派生的子 agent） | Read / Glob / Grep + MCP `generateBuildWorkflow` / `inspectWorkflow`（无 Write/Edit/Bash） | BuildWorkflow 源、固定辅助材料与预期产物使用说明（经宿主 registry 落盘） |
-| refactor | `REFACTOR_AGENT_TOOLS`：Read / Write / Edit / Glob / Grep / **Bash** | candidate worktree 内的改动 |
+| refactor | `REFACTOR_AGENT_TOOLS`：Read / Write / Edit / Glob / Grep / **Bash**；声明技能时 SDK 工具集追加 `Skill` | candidate worktree 内的改动 |
+
+- **refactor 技能**：会话声明 `REFACTOR_SKILLS = ["c-refactor:c-refactor-techniques"]`，宿主机在提示词开头给出 `.claude/plugins/c-refactor/skills/c-refactor-techniques/SKILL.md` 的绝对路径，要求改 C 代码前先读。`sdkToolsOf` 在声明技能时把 `Skill` 补进 SDK 的严格 `tools` 列表（缺少它 CLI 会隐藏全部 plugin skill），可调用的技能仍由 `skills` 名单限定。技能只提供重构技巧知识，不增加文件或进程权限；`sessionPluginDirs` 为所有会话加载 `workflow-spec` 与 `c-refactor` 两个本地插件。
 
 - **反馈修复会话**（`--auto-retry`，默认 3 次）：源策略违规由 `source-repair` 会话处理，原版构建失败由 `build-repair` 会话处理；候选代码失败或行为失配继续原 refactor 会话，测试脚本错误继续原 test-writer 会话。`--exam-precheck`（默认关闭）在重构前用原版代码彩排考卷：预检失败走同一套路由（原版构建 → build-repair，脚本错误或考卷自违 → test-writer）；此时候选尚未建立，修复轮会重新建场并跑完整重构。正式验证中若全部失配都是考卷自违（原版代码不满足自身 `both-matches` 模式），路由为 `needs-diagnosis` 并直接停止，不消耗修复次数。环境、宿主或无法分类的失败直接停止。
 - **test-writer** 在同一会话中先按 `verification-planning` skill 调查源码、选择验证方式并调用 `submitVerificationAnalysis`，再加载实现规范、编写测试和辅助代码。宿主要求本次成功提交计划，原子保存到运行目录的 `workflows/verification-analysis.json`；会话结束后关闭提交。源码证据、测量与推断分开，推荐 mock 时需说明接入点、模拟行为和覆盖损失。结构检查不证明计划内容正确。构建依赖通过 `dep-registry` MCP server 声明。
