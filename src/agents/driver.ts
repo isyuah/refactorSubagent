@@ -9,7 +9,7 @@ import {
   type SessionStore,
 } from "@anthropic-ai/claude-agent-sdk";
 
-import { TOOL_PLUGIN_DIR } from "./workflow-skills.js";
+import { sessionPluginDirs } from "./workflow-skills.js";
 import { AgentProgress } from "./progress.js";
 
 /**
@@ -113,6 +113,20 @@ export interface DriverOptions {
 }
 
 
+/**
+ * The SDK serializes `tools` into the CLI's strict `--tools` replacement: a
+ * list without "Skill" removes the Skill tool entirely, which hides every
+ * plugin skill regardless of `plugins`/`skills` (verified live against
+ * claude.exe 2.1.259 — the 0.3.245-era behavior differed). When a session
+ * names skills, restore the Skill tool; WHICH skills it may invoke stays
+ * bounded by the `skills` name list (mapped to Skill(name) permissions).
+ */
+export function sdkToolsOf(allowedTools: readonly string[], skills: readonly string[] | undefined): string[] {
+  const withSkill = skills !== undefined && skills.length > 0;
+  if (withSkill && !allowedTools.includes("Skill")) return [...allowedTools, "Skill"];
+  return [...allowedTools];
+}
+
 export async function runAgent(o: DriverOptions): Promise<DriverRun> {
   const timeoutMs = normalizeTimeout(o.timeoutMs);
   const executable = o.executable ?? resolveClaudeExecutable();
@@ -124,11 +138,11 @@ export async function runAgent(o: DriverOptions): Promise<DriverRun> {
     prompt: o.prompt,
     options: {
       cwd: o.cwd,
-      tools: combinedAllowed,
+      tools: sdkToolsOf(combinedAllowed, o.skills),
       allowedTools: combinedAllowed,
       permissionMode: "acceptEdits",
       settingSources: ["user"],
-      plugins: [{ type: "local", path: TOOL_PLUGIN_DIR }],
+      plugins: sessionPluginDirs(),
       settings: { disableAllHooks: true, permissions: { deny: [...SESSION_DENY_RULES] } },
       // The SDK requires local persistence when mirroring to a sessionStore.
       persistSession: o.sessionStore !== undefined,
