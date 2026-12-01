@@ -43,6 +43,9 @@ export interface FeedbackLoopConfig {
   /** Absolute path of the current exam entry (test-repair lane writes the
    *  fixed exam to the SAME path). Null when the checkpoint is unavailable. */
   readonly locateExamEntry: () => string | null;
+  /** Repo root, used to resolve a repo-relative exam path carried in the
+   *  failure attribution (resolution failures happen before any checkpoint). */
+  readonly repoPath?: string;
   /** Compose the build-repair brief (needs the failed build's specifics from
    *  the current checkpoint). Null = checkpoint unavailable, stop honestly. */
   readonly composeBuildBrief: (evidence: RepairEvidence, round: number) => string | null;
@@ -370,8 +373,15 @@ export async function runFeedbackLoop(config: FeedbackLoopConfig): Promise<Feedb
       persistBudget();
       beginRepair(round, sessionId, "refactor", decision.evidence, dialogueId, reusedBaseline !== null);
     } else if (decision.kind === "repair-test") {
-      const dialogueId = result.workflowsDialogueId ?? persisted.dialogues.testWriter ?? null;
-      const testEntry = config.locateExamEntry();
+      // 出卷解析失败发生在任何 checkpoint 之前：locateExamEntry 无方案可查，
+      // 但宿主已在失败详情里带回对话句柄与考卷路径。
+      const detail = result.failure?.detail ?? {};
+      const detailDialogue = typeof detail["dialogue_id"] === "string" ? detail["dialogue_id"] : null;
+      const detailTestEntry = typeof detail["test_entry"] === "string" && config.repoPath !== undefined
+        ? join(config.repoPath, detail["test_entry"])
+        : null;
+      const dialogueId = result.workflowsDialogueId ?? persisted.dialogues.testWriter ?? detailDialogue ?? null;
+      const testEntry = config.locateExamEntry() ?? detailTestEntry;
       const patch = result.patch;
       if ((dialogueId === null && !config.allowFreshTestRepair) || testEntry === null) {
         return finish("missing-input", "原测试编写对话编号或测试脚本路径不可用。");

@@ -237,6 +237,41 @@ describe("routeFailure — the six routing rules", () => {
     expect(decision.kind).toBe("repair-test");
   });
 
+  test("exam source transpilation failure routes to the authoring dialogue (exam repair)", () => {
+    // 出题会话刚写出的源码无法解析 → 定义上是考卷缺陷，交回出题对话修复。
+    const decision = routeFailure(
+      input({
+        state: "ABORTED",
+        failure: {
+          stage: "workflows",
+          category: "resolution",
+          component: "workflow-resolution",
+          retryable: false,
+          reason: "workflow syntax/type-preserving transpilation failed: BuildMessage: Unexpected )",
+          detail: {
+            dialogue_id: "conv-author",
+            test_entry: ".refactor/runs/s1/workflows/test/test-workflow.ts",
+          },
+        },
+      }),
+    );
+    expect(decision.kind).toBe("repair-test");
+  });
+
+  test("other resolution failures still stop (no dialogue to repair)", () => {
+    const decision = routeFailure(
+      input({
+        failure: {
+          ...BASELINE_BUILD,
+          category: "resolution",
+          component: "workflow-resolution",
+          reason: "missing test workflow entry",
+        },
+      }),
+    );
+    expect(decision.kind).toBe("stop");
+  });
+
   test("rule 6: host and cancel failures stop immediately", () => {
     const host = routeFailure(
       input({

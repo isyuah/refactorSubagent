@@ -9,6 +9,8 @@
  *      stop for the human.
  *   2. candidate build failed (baseline passed) → repair-refactor.
  *   3. test workflow failed as a SCRIPT error → repair-test (test-writer).
+ *   3.5 exam source failed to parse/transpile → repair-test: the authoring
+ *      session just wrote that source, and only its dialogue can fix it.
  *   4. test workflow failed because the PROGRAM crashed on that side →
  *      repair-refactor.
  *   5. REJECTED (behavior mismatch) → repair-refactor only, with the diff
@@ -118,6 +120,19 @@ export function isEnvironmentFailure(reason: string): boolean {
     "tool not found",
   ];
   return markers.some((marker) => text.includes(marker));
+}
+
+/**
+ * 出卷源码的语法/转译失败？考卷源码是本次出题会话刚刚写出的产物——无法解析
+ * 即定义上属于考卷缺陷，交回出题对话修复，而不是以不可分类错误直接停止。
+ * 只匹配宿主的转译/语法诊断字样，避免把「材料不可信」等一并放行。
+ */
+export function isExamSourceFailure(reason: string): boolean {
+  const text = reason.toLowerCase();
+  return (
+    text.includes("transpilation failed") ||
+    text.includes("workflow source could not be parsed")
+  );
 }
 
 /** Decide what the loop does with a failed round. */
@@ -230,6 +245,12 @@ export function routeFailure(input: RouterInput): FeedbackDecision {
       reason: "unclassifiable",
       detail: `test guard fired on the baseline side: ${reason}`,
     };
+  }
+
+  // 考卷源码转译/语法失败：出题会话刚写出的源码无法解析，定义上属于考卷
+  // 缺陷。路由回出题对话修复（解析失败时宿主仍保留 dialogue_id/test_entry）。
+  if (category === "resolution" && isExamSourceFailure(reason)) {
+    return { kind: "repair-test", evidence: evidenceBase };
   }
 
   // Environment category (preflight probes) and everything else: stop.

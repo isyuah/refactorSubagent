@@ -33,6 +33,7 @@ function fakeResult(options: {
   commitSha?: string;
   failure?: { category: string; component: string; reason: string } | null;
   failureDetail?: Record<string, unknown>;
+  stage?: string;
   mismatches?: readonly { name: string; reason: string; relation?: string; baselineMatched?: boolean }[];
 }): StageFlowResult {
   return {
@@ -82,7 +83,7 @@ function fakeResult(options: {
       : {
           kind: "failure-report" as const,
           version: 1 as const,
-          stage: "verify",
+          stage: options.stage ?? "verify",
           category: options.failure.category,
           component: options.failure.component,
           retryable: true,
@@ -687,6 +688,45 @@ describe("runFeedbackLoop", () => {
     );
     expect(outcome.stoppedBecause).toBe("routed-stop");
     expect(captured.repairContexts).toHaveLength(0);
+  });
+
+  test("exam source transpilation failure routes back to the authoring dialogue (exam repair)", async () => {
+    // 出卷解析失败发生在 checkpoint 之前：没有方案可查，对话句柄与考卷路径
+    // 由失败详情带回。修复轮续用原出题对话，而不是以 missing-input 停止。
+    const captured: Captured = { rounds: [], repairContexts: [], notifications: [], pinnedCalls: 0 };
+    const config = makeConfig(
+      [
+        fakeResult({
+          state: "ABORTED",
+          stage: "workflows",
+          failure: {
+            category: "resolution",
+            component: "workflow-resolution",
+            reason: "workflow syntax/type-preserving transpilation failed: BuildMessage: Unexpected )",
+          },
+          failureDetail: {
+            dialogue_id: "conv-author",
+            test_entry: ".refactor/runs/s1/workflows/test/test-workflow.ts",
+          },
+        }),
+        fakeResult({ state: "ACCEPTED" }),
+      ],
+      captured,
+    );
+    const outcome = await runFeedbackLoop({
+      ...config,
+      locateExamEntry: () => null,
+      repoPath: "D:\\fake\\repo",
+    });
+    expect(outcome.stoppedBecause).toBe("accepted");
+    expect(captured.rounds).toEqual(["initial", "repair-2"]);
+    const context = captured.repairContexts[0];
+    expect(context?.lane).toBe("test");
+    if (context?.lane === "test") {
+      expect(context.dialogueId).toBe("conv-author");
+      expect(context.testEntry).toContain("test-workflow.ts");
+      expect(context.candidateBranch).toBeNull();
+    }
   });
 
   test("pinned exam unavailable stops instead of re-authoring", async () => {

@@ -158,11 +158,16 @@ export async function runDeclaredResolution(options: {
         },
       });
     }
+    // 出卷解析失败时保留对话句柄与考卷路径：反馈道的考卷修复需要它们，
+    // 否则会话 id 随异常丢失，修复轮只能以 missing-input 停止。
     throw new StageFailureError(errorMessage(error), {
       category: "resolution",
       component: "workflow-resolution",
       retryable: false,
-      detail: {},
+      detail: {
+        ...(session.dialogueId !== undefined ? { dialogue_id: session.dialogueId } : {}),
+        test_entry: relative(options.repoDir, testEntry).split("\\").join("/"),
+      },
     });
   }
 

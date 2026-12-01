@@ -101,6 +101,7 @@ export async function runFeedbackStageFlow(
           }),
       loadPinnedWorkflows: () => plan === null ? null : loadReusableWorkflowsStageFromView(repo, plan),
       locateExamEntry: () => plan?.testEntry ?? null,
+      repoPath: repo,
       loadCurrentBuilds: () => plan?.builds ?? [],
       composeBuildBrief: (evidence, round) => {
         if (plan === null) return null;
