@@ -159,10 +159,14 @@ const PIPELINE_LAYERS: LayeredConfigSpec<{ repoRoot: string; homeDir: string }, 
   resolve: (merged) => Pipeline.parse(merged),
   checkFile: checkPipelineFile,
   paths: ({ repoRoot, homeDir }) => pipelinePaths(repoRoot, homeDir),
-  parseValue: (text) => {
-    const value = Number(text);
-    return Number.isFinite(value) && text.trim().length > 0 ? value : text;
+  overrideKeys: (parent, node) => {
+    const stage = parent === "stages.refactor" ? RefactorStage
+      : parent === "stages.prepare" ? PrepareStage
+      : parent === "stages.workflows" ? WorkflowsStage : undefined;
+    const mode = stage?.options.find(option => option.shape.mode.value === node.mode);
+    return mode && Object.keys(mode.shape);
   },
+  parseValue: (text, raw) => /^(version|stages\.workflows\.revision)\s*=/.test(raw) ? Number(text) : text,
 };
 
 function checkPipelineFile(json: unknown): FileCheck {

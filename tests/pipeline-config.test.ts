@@ -65,6 +65,17 @@ describe("pipeline stage-source config", () => {
     expect(buildStageFlow(pipeline).refactor).toBeUndefined();
   });
 
+  test("the selected stage mode accepts its own fields even when defaults omit them", () => {
+    const { repo, home } = tempRoots();
+    const stages = (...values: string[]) => resolvePipeline({ repoRoot: repo, homeDir: home, overrides: { values } }).pipeline.stages;
+    expect(stages("stages.refactor.mode=patch", "stages.refactor.patchFile=dir/a b.patch").refactor)
+      .toEqual({ mode: "patch", patchFile: "dir/a b.patch" });
+    expect(stages("stages.prepare.mode=reuse", "stages.prepare.branch=123", "stages.prepare.baseSha=0123456").prepare)
+      .toEqual({ mode: "reuse", branch: "123", baseSha: "0123456" });
+    expect(() => stages("stages.refactor.patchFile=unused.patch")).toThrow(/unknown stage override/);
+    expect(() => stages("stages.refactor.mode=patch", "stages.refactor.patchFiel=wrong")).toThrow(/unknown stage override/);
+  });
+
   test("refactor 'none' without a reused candidate branch is refused up front", () => {
     const { repo, home } = tempRoots();
     writePipeline(repo, {
