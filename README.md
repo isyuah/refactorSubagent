@@ -35,6 +35,29 @@ bun run scripts/cli.ts run <repo> --task "<重构任务>" --session s1
 bun run scripts/cli.ts limits <repo>       # 当前生效的超时/资源阈值及其来源
 ```
 
+## 让外部 AI 调用 CLI
+
+将仓库中的 [safe-refactor/SKILL.md](skills/safe-refactor/SKILL.md) 交给能执行本地命令的 AI 阅读即可。Skill 以自身位置定位本仓库的 CLI，目标 C 项目可以在另一个目录。`agent` 入口自动关闭交互、颜色和进度，stdout 返回单条 JSON，参数错误也会返回简短的 `kind=error` 消息。
+
+```sh
+bun scripts/cli.ts agent --help
+bun scripts/cli.ts agent preflight ../my-project
+bun scripts/cli.ts agent run ../my-project --task "提取重复的参数检查，保留错误码和输出"
+bun scripts/cli.ts agent show "<report_path>" comparison.checks.0
+```
+
+`agent run` 返回判定、候选分支与提交、前 8 个改动文件、比较统计和前 3 个差异的原始下标。`agent tests prepare` 和 `agent tests review` 返回方案保存位置、原版试跑状态和覆盖信息。`report_path` 指向本次完整报告，直接查询即可复查。需要完整的环境探测结果时用 `preflight <repo> --format json`。
+
+| 需要查看的内容 | `agent show "<report_path>"` 后接的字段 |
+|---|---|
+| 报告提供的顶层字段 | 省略字段名 |
+| 全部差异的名称与原始下标 | `comparison.differences` |
+| 某个检查项的原版值和候选值 | `comparison.checks.0`，将 0 替换为 `index` |
+| 改动、构建、错误和修复记录 | `candidate.changed_files`、`builds`、`failure`、`feedback.rounds` |
+| 测试方案里的场景与试跑结果 | `content.metadata.review.scenarios`、`content.metadata.trial.observations` |
+
+列表默认每页最多 10 条，可用 `--limit` 调到 50 条。列表内容和长文本每页约 4096 字符。将 `next_offset` 传给 `--offset` 继续读取，值为 `null` 时结束。单项过长会提供具体字段路径，较大的对象只列出子字段。完整运行报告和测试准备报告仍分别保存在 `run-summary.json` 和 `preparation.json` 中。
+
 ## 终端工作台与启动配置
 
 交互终端默认使用 **OpenTUI**。测试准备、测试审阅和普通 `run` 共用一套工作台：

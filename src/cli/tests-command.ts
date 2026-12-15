@@ -1,9 +1,10 @@
 import { createInterface } from "node:readline/promises";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { LayerOverrides } from "../config/layers.js";
 import { TestPreparation } from "../testing/preparation.js";
 import type { TestsCommand } from "./args.js";
 import { CliUsageError } from "./args.js";
+import { agentPreparation } from "./agent.js";
 import { CliInputCancelled, createRunSessionId } from "./input.js";
 import { preparationPages } from "./test-report.js";
 import type { Workbench } from "./tui/workbench.js";
@@ -12,7 +13,7 @@ import { cleanText, TerminalStyle } from "./terminal.js";
 import { RunDisplay } from "./display.js";
 import type { RunProgressEvent } from "../runtime/progress.js";
 
-export async function executeTestsCommand(command: TestsCommand, overrides: LayerOverrides, workbench: Workbench | null = null): Promise<{
+export async function executeTestsCommand(command: TestsCommand, overrides: LayerOverrides, workbench: Workbench | null = null, agentMode = false): Promise<{
   exitCode: number; continuation: { directory: string; task: string } | null;
 }> {
   const ci = Boolean(process.env.CI) && !/^(false|0)$/i.test(process.env.CI!);
@@ -24,7 +25,7 @@ export async function executeTestsCommand(command: TestsCommand, overrides: Laye
     if (!scope) throw new CliInputCancelled();
   }
   let terminal: PreparationScreen | null = null;
-  const display = new RunDisplay({ verbosity: command.verbosity, progress: "plain", format: command.format, color: command.color });
+  const display = new RunDisplay({ verbosity: command.verbosity, progress: agentMode ? "off" : "plain", format: command.format, color: command.color });
   const preparation = new TestPreparation({ repo: resolve(command.repo), sessionRoot: resolve(command.sessionRoot ?? command.repo),
     session: command.session ?? createRunSessionId(), ...(scope === null ? {} : { scope }),
     ...(command.from === null ? {} : { from: resolve(command.from) }), limitOverrides: overrides,
@@ -56,7 +57,8 @@ export async function executeTestsCommand(command: TestsCommand, overrides: Laye
       console.log(cleanText(`测试准备：${view.content.metadata.trial.status}\n${view.saved ? "保存方案：" + view.saved : "方案尚未保存"}\n证据目录：${preparation.directory}`));
       return { exitCode: view.content.metadata.trial.status === "failed" ? 1 : 0, continuation };
     }
-    if (command.format === "json") console.log(JSON.stringify(result, null, 2));
+    if (agentMode) console.log(JSON.stringify(agentPreparation(view, join(preparation.directory, "preparation.json"))));
+    else if (command.format === "json") console.log(JSON.stringify(result, null, 2));
     else {
       const style = new TerminalStyle({ color: command.color, output: process.stdout });
       for (const page of preparationPages(view)) {

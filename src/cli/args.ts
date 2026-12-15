@@ -438,20 +438,20 @@ function requiredEntry(args: string[]): string {
   return entry;
 }
 
-function nextValue(args: readonly string[], index: number, option: string): string {
+export function nextValue(args: readonly string[], index: number, option: string): string {
   const value = args[index];
   if (value === undefined || value.startsWith("--")) throw new CliUsageError(`${option} requires a value`);
   return value;
 }
 
-function parsePositiveInteger(value: string, option: string): number {
+export function parsePositiveInteger(value: string, option: string): number {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new CliUsageError(`${option} must be a positive integer`);
   return parsed;
 }
 
 /** Like parsePositiveInteger but accepts 0 (e.g. --auto-retry 0 disables retrying). */
-function parseNonNegativeInteger(value: string, option: string): number {
+export function parseNonNegativeInteger(value: string, option: string): number {
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 0) {
     throw new CliUsageError(`${option} must be a non-negative integer`);
@@ -473,6 +473,7 @@ export const CLI_HELP = `Test preparation:
   --configure, --no-color and --no-interactive. Non-interactive preparation saves and exits.
 
 Usage:
+  bun scripts/cli.ts agent --help           Compact JSON for agents; read details with agent show
   bun scripts/cli.ts preflight [repo] [--format human|json]
   bun scripts/cli.ts run [repo] [--task <text>] [--session <id>] [--session-root <dir>]
                             [--worktree-root <dir>] [--inject <src>=<dest>]
