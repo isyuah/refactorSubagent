@@ -1,4 +1,6 @@
 import { executeTestsCommand } from "../src/cli/tests-command.js";
+import { AGENT_HELP, agentError, agentPreflight, agentRun, parseAgentCommand } from "../src/cli/agent.js";
+import { showAgentReport } from "../src/cli/agent-show.js";
 import { loadTestPlan, loadLocalDialogue } from "../src/testing/bundle.js";
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -44,28 +46,48 @@ import { prepareCliLaunch } from "../src/cli/ui.js";
 import type { Workbench } from "../src/cli/tui/workbench.js";
 import type { RunScreen } from "../src/cli/tui/run.js";
 
-let activeWorkbench: Workbench | null = null;
-try {
-  const { overrides, remaining } = extractLimitArgs(Bun.argv.slice(2));
+const agentMode = Bun.argv[2] === "agent";
+
+async function main(): Promise<number> {
+  const args = Bun.argv.slice(agentMode ? 3 : 2);
+  if (agentMode && (args.length === 0 || args[0] === "--help" || args[0] === "help")) {
+    console.log(JSON.stringify(AGENT_HELP));
+    return 0;
+  }
+  if (agentMode && args[0] === "show") {
+    console.log(JSON.stringify(showAgentReport(args.slice(1))));
+    return 0;
+  }
+  const { overrides, remaining } = extractLimitArgs(args);
   const { overrides: pipelineOverrides, remaining: argv } = extractPipelineArgs(remaining);
-  const launch = await prepareCliLaunch(argv, overrides, pipelineOverrides);
-  activeWorkbench = launch.workbench;
-  if (launch.command.kind !== "tests") installOwnedProcessSignalHandlers({ beforeExit: async () => { await activeWorkbench?.close(); } });
-  const exitCode = await execute(launch.command, launch.limitOverrides, launch.pipelineOverrides, activeWorkbench);
+  const launch = agentMode
+    ? { command: parseAgentCommand(argv), limitOverrides: overrides, pipelineOverrides, workbench: null }
+    : await prepareCliLaunch(argv, overrides, pipelineOverrides);
+  const { command, workbench } = launch;
+  if (command.kind !== "tests") installOwnedProcessSignalHandlers({ beforeExit: async () => { await workbench?.close(); } });
+  try {
+    return await execute(command, launch.limitOverrides, launch.pipelineOverrides, workbench);
+  } finally {
+    await workbench?.close();
+  }
+}
+
+try {
+  const exitCode = await main();
   if (exitCode !== 0) process.exitCode ??= exitCode;
 } catch (cause) {
-  await activeWorkbench?.close();
-  if (cause instanceof CliInputCancelled) {
+  const code = cause instanceof CliInputCancelled ? cause.exitCode : cause instanceof CliUsageError ? 2 : 1;
+  process.exitCode ??= code;
+  if (agentMode) {
+    console.log(JSON.stringify(agentError(cause, code)));
+  } else if (cause instanceof CliInputCancelled) {
     console.error(cause.message);
-    process.exitCode ??= cause.exitCode;
   } else if (cause instanceof CliUsageError) {
     console.error(`error: ${cause.message}\n\n${CLI_HELP}`);
-    process.exitCode ??= 2;
   } else {
     console.error(cause instanceof Error ? cause.stack ?? cause.message : String(cause));
-    process.exitCode ??= 1;
   }
-} finally { await activeWorkbench?.close(); }
+}
 
 async function execute(
   command: CliCommand,
@@ -80,7 +102,7 @@ async function execute(
   if (command.kind === "preflight") return executePreflight(command, overrides);
   if (command.kind === "run") return executeRun(command, overrides, pipelineOverrides, workbench);
   if (command.kind === "tests") {
-    const outcome = await executeTestsCommand(command, overrides, workbench);
+    const outcome = await executeTestsCommand(command, overrides, workbench, agentMode);
     if (outcome.continuation === null) return outcome.exitCode;
     installOwnedProcessSignalHandlers({ beforeExit: async () => { await workbench?.close(); } });
     const continuation: RunCommand = { kind: "run", ui: command.ui, configure: false, repo: command.repo, task: outcome.continuation.task, tests: outcome.continuation.directory,
@@ -140,7 +162,8 @@ function executePreflight(command: PreflightCommand, overrides: LayerOverrides):
   const host = probeHost(repo, { toolTimeoutMs: limits.probes.hostMs });
   const project = detectCProject(repo);
   const value = { repo, host, project };
-  if (command.format === "json") console.log(JSON.stringify(value, null, 2));
+  if (agentMode) console.log(JSON.stringify(agentPreflight(repo, host, project)));
+  else if (command.format === "json") console.log(JSON.stringify(value, null, 2));
   else {
     console.log(`repo: ${repo}`);
     console.log(`platform: ${host.platform}/${host.arch}`);
@@ -225,6 +248,11 @@ async function executeRun(
     }
     display.stop();
     if (screen && workbench) { await screen.finish(result.report); await workbench.close(); }
+    const exitCode = result.state === "ACCEPTED" && result.report.finalization_error === null ? 0 : 1;
+    if (agentMode) {
+      console.log(JSON.stringify(agentRun(result.report, result.provenance.verification_authoritative)));
+      return exitCode;
+    }
     const declaredBuilds = result.declared?.declaredSet.builds.map((build) => build.id) ?? [];
     const summary = {
       state: result.state,
@@ -266,7 +294,7 @@ async function executeRun(
         if (declaredBuilds.length > 0) console.log(style.render([styled("declared builds: ", "accent"), declaredBuilds.join(", ")]));
       }
     }
-    return result.state === "ACCEPTED" && result.report.finalization_error === null ? 0 : 1;
+    return exitCode;
   } finally {
     display.stop();
     process.off("exit", onExit);

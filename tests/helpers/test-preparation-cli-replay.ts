@@ -16,6 +16,8 @@ mock.module("../../src/agents/driver.js", () => ({ runAgent: (o: DriverOptions) 
   return replay.author({ ...o, agents: o.agents ?? {}, mcpServers: { "dep-registry": server }, allowedTools: o.allowedTools,
     extraAllowedTools: o.extraAllowedTools ?? [], skills: o.skills ?? [], maxTurns: o.maxTurns ?? null });
 } }));
-Bun.argv.splice(0, Bun.argv.length, process.execPath, "scripts/cli.ts", "tests", "prepare", fixture.repo, "--scope", "Protect function results", "--session-root", fixture.sessionRoot,
-  "--session", "cli-preparation", "--ui", "plain", "--format", "json", "--no-color", "--no-interactive");
+const args = ["tests", "prepare", fixture.repo, "--scope", "Protect function results", "--session-root", fixture.sessionRoot, "--session", "cli-preparation"];
+if (Bun.argv[3] === "agent") args.unshift("agent");
+else args.push("--ui", "plain", "--format", "json", "--no-color", "--no-interactive");
+Bun.argv.splice(0, Bun.argv.length, process.execPath, "scripts/cli.ts", ...args);
 await import("../../scripts/cli.js");

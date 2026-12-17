@@ -1,20 +1,21 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { join, relative } from "node:path";
-import { z } from "zod";
+import { join } from "node:path";
 import type {
   FailureCategory,
   FailureReport,
   HostPreflight,
   ProjectDetection,
 } from "../artifacts/index.js";
-import { curateBuildWorkflow, loadAliases } from "../workflow/curator.js";
 import { runRefactor } from "../agents/refactor.js";
 import { Orchestrator } from "../orchestrator/orchestrator.js";
 import { SessionStore } from "../orchestrator/store.js";
 import { E2ELogger } from "./e2e-log.js";
 import { StageFailureError } from "./stage-failure.js";
+import { abort, abortReason, persistFailureReport, verificationAbortAttribution } from "./stage-abort.js";
+import { saveStageCheckpoints, workflowsCheckpointData, type StageCheckpoint } from "./stage-checkpoints.js";
+import { verifyRequestOf } from "./stage-verify-request.js";
+import { promoteRunLocalBuilds } from "./run-local-builds.js";
 import { precheckDeclaredExam } from "./exam-precheck.js";
 import { FileSessionStore } from "./session-store.js";
 import { detectCProject } from "./project-detector.js";
@@ -22,7 +23,6 @@ import { probeHost } from "./host-preflight.js";
 import {
   runWorkflowVerification,
   type WorkflowVerificationOutcome,
-  type WorkflowVerificationRequest,
 } from "./workflow-pipeline.js";
 import { applyInjections, type InjectionSpec } from "./inject.js";
 import { TrackedRepositoryGuard, type IntegrityInput } from "./verification-integrity.js";
@@ -34,15 +34,9 @@ import {
   resolveHead,
   type WorktreePair,
 } from "./worktree.js";
-import type {
-  BehaviorContract,
-  DeclaredBuildSet as DeclaredBuildSetValue,
-  DependencyManifest,
-  TestSpec,
-  WorkflowResolution,
-} from "../artifacts/index.js";
 import type { TestWorkflowResolution } from "../workflow/test-workflow.js";
 import type { BuildWorkflowResolution } from "../workflow/build-workflow.js";
+import type { DeclaredBuildSet as DeclaredBuildSetValue } from "../artifacts/index.js";
 import {
   describeLimits,
   resolveLimits,
@@ -51,6 +45,11 @@ import {
 import type { LayerOverrides } from "../config/layers.js";
 import { runDeclaredResolution } from "./author-workflows.js";
 export { buildDeclaredResolution } from "./author-workflows.js";
+// Resume consumers (stage-resume.ts) and external callers keep importing the
+// checkpoint surface from the stage-flow module; the implementation lives in
+// stage-checkpoints.ts.
+export { loadStageCheckpoints } from "./stage-checkpoints.js";
+export { saveStageCheckpoints, type StageCheckpoint };
 import { RunReportCollector, type ProgressObserver, type RunConfiguration, type RunReport, type RunStage } from "./progress.js";
 
 /**
@@ -402,7 +401,17 @@ export async function runStageFlow(req: StageFlowRequest): Promise<StageFlowResu
   // Stage-completion facts for resume; rewritten after each completed stage.
   const checkpoints: StageCheckpoint[] = [];
   const done = (): Omit<StageFlowResult, "report"> =>
-    result(store, logger, declared, verification, refactorSummary, refactorDialogueId, workflowsDialogueId, measuredPatch, provenance);
+    result({
+      store,
+      logger,
+      declared,
+      verification,
+      refactorSummary,
+      refactorDialogueId,
+      workflowsDialogueId,
+      measuredPatch,
+      provenance,
+    });
 
   const execute = async (): Promise<Omit<StageFlowResult, "report">> => {
     try {
@@ -452,46 +461,17 @@ export async function runStageFlow(req: StageFlowRequest): Promise<StageFlowResu
       checkpoints.push({ stage: "workflows", at: now(), data: workflowsCheckpointData(req.repoPath, workflows) });
       saveStageCheckpoints(store, checkpoints);
       if (req.examPrecheck === true && declared !== null) {
-        const precheckDeclared = declared;
-        // 预检只对"自驱动考卷 + 实际 base 就是 HEAD"成立：
-        //  - 声明式考卷（CTest/TestSpec）不走自驱动执行器，需另做预演路径；
-        //  - prepare 若按配置的 baseSha 建基线（reuse 模式），HEAD 未必是它要用的
-        //    提交——调用方通过 precheckBaseSha 显式声明 base，与 HEAD 一致才彩排。
-        const selfDriven = precheckDeclared.testResolution.workflow === null;
-        const head = resolveHead(req.repoPath);
-        // 修复轮与配置 reuse 会显式给出 base；自定义 prepare 没有声明 base
-        // 时无法判断 HEAD 是否正确，保守跳过而不是彩排错的提交。
-        const precheckBase = req.precheckBaseSha ?? (flow.prepare === undefined ? head : null);
-        if (!selfDriven || precheckBase === null || precheckBase !== head) {
-          logger.warn("exam precheck skipped", {
-            reason: !selfDriven
-              ? "declarative exam (not self-driven)"
-              : precheckBase === null
-                ? "custom prepare stage does not declare its base commit"
-                : "the run base differs from the current HEAD",
-            base: precheckBase ?? "unknown",
-            head,
-          });
-        } else {
-          logger.phase("EXAM_PRECHECK");
-          await precheckDeclaredExam({
-            repoPath: req.repoPath,
-            host: preflight.host,
-            project: preflight.project,
-            limits: ctx.limits,
-            ...(logger !== undefined ? { logger } : {}),
-            // 与声明集一一对应：归因与修复简报都按声明的 build id 定位。
-            builds: precheckDeclared.buildResolutions.map((resolution, index) => ({
-              id: precheckDeclared.declaredSet.builds[index]?.id ?? resolution.manifest.id,
-              resolution,
-            })),
-            test: precheckDeclared.testResolution,
-            // 与真实验证同等的输入面：辅助材料与 --inject 文件一并落地，
-            // 否则读材料的考卷会在预检里误报 ENOENT。
-            ...(precheckDeclared.materials.length > 0 ? { materials: precheckDeclared.materials } : {}),
-            ...(req.injections !== undefined && req.injections.length > 0 ? { injections: req.injections } : {}),
-          });
-        }
+        await runExamPrecheck({
+          repoPath: req.repoPath,
+          logger,
+          limits: ctx.limits,
+          host: preflight.host,
+          project: preflight.project,
+          declared,
+          customPrepare: flow.prepare !== undefined,
+          precheckBaseSha: req.precheckBaseSha,
+          injections: req.injections,
+        });
       }
 
       currentStage = "prepare";
@@ -567,24 +547,7 @@ export async function runStageFlow(req: StageFlowRequest): Promise<StageFlowResu
       // injection cannot appear in the measured change set) and the refactor
       // session is over (so it never saw what it is judged by). The verification
       // stage itself is untouched and stays authoritative.
-      const injectedFiles = new Map<string, IntegrityInput>();
-      if (req.injections !== undefined && req.injections.length > 0) {
-        const reports = applyInjections(
-          [prepared.worktrees.baselineDir, prepared.worktrees.candidateDir],
-          req.injections,
-        );
-        logger.artifact("injections.json", { injections: reports });
-        for (const report of reports) {
-          for (const file of report.files) injectedFiles.set(file.path, { path: file.path, sha256: file.sha256 });
-          logger.info("judge material injected", {
-            source: report.source,
-            dest: report.dest,
-            worktree: report.worktree,
-            files: report.files.length,
-            pre_existing: report.preExisting.length,
-          });
-        }
-      }
+      const injectedFiles = injectJudgeMaterial(prepared.worktrees, req.injections, logger);
 
       currentStage = "verify";
       logger.phase("VERIFICATION");
@@ -738,10 +701,7 @@ export const defaultWorkflowsStage: WorkflowsStage = async (ctx, input) => {
   ctx.logger.info("test-writer session wall time", {
     duration_ms: Math.round(performance.now() - sessionStarted),
   });
-  ctx.logger.artifact("declared-build-set.json", declared.declaredSet);
-  ctx.logger.artifact("workflow-resolution-test.json", declared.testResolution);
-  // testSource is TypeScript source, not JSON — store it as text for audit.
-  ctx.logger.artifact("test-workflow.json", { kind: "test-workflow-source", source: declared.testSource });
+  recordDeclaredArtifacts(ctx.logger, declared);
   ctx.logger.info("declared build set resolved", {
     build_count: declared.declaredSet.builds.length,
     test_entry: declared.testResolution.entry,
@@ -807,6 +767,14 @@ export function continuedWorkflowsStage(spec: {
       ...(dialogueId !== undefined ? { dialogueId } : {}),
     };
   };
+}
+
+/** Persist the authored declaration for audit; shared by both workflows stages. */
+function recordDeclaredArtifacts(logger: E2ELogger, declared: DeclaredAgentResolution): void {
+  logger.artifact("declared-build-set.json", declared.declaredSet);
+  logger.artifact("workflow-resolution-test.json", declared.testResolution);
+  // testSource is TypeScript source, not JSON — store it as text for audit.
+  logger.artifact("test-workflow.json", { kind: "test-workflow-source", source: declared.testSource });
 }
 
 /** Host default: create the candidate branch and both worktrees. */
@@ -881,173 +849,111 @@ export function verifyStageWithReuse(options: {
   return verify;
 }
 
-function verifyRequestOf(ctx: StageContext, input: VerifyStageInput): WorkflowVerificationRequest {
-  const { declared } = input.workflows;
-  const firstBuild = declared.buildResolutions[0]!;
-  return {
-    repoPath: ctx.repoPath,
-    worktrees: input.candidate.worktrees,
-    store: ctx.store,
-    logger: ctx.logger,
-    host: input.preflight.host,
-    project: input.preflight.project,
-    contract: defaultContract(),
-    deps: defaultDeps(),
-    tests: defaultTests(),
-    // Declared mode: DeclaredBuildSet artifact + declared test resolution
-    // replace the legacy single build resolution in the state machine.
-    buildResolution: {
-      kind: "workflow-resolution",
-      version: 1,
-      workflow_kind: "build",
-      mode: "declared",
-      workflow_id: "declared-set",
-      workflow_revision: 1,
-      build_workflow: null,
-      entry_root: "workspace",
-      root_path: ctx.repoPath,
-      entry: "declared-build-set",
-      source_hash: declared.declaredSet.source_hash,
-      candidate_entries: [],
-      reason: "declared build set",
-    },
-    testResolution: declaredResolutionArtifact(declared),
-    build: firstBuild,
+/**
+ * The optional exam rehearsal between the workflows and prepare stages. Runs
+ * only for a self-driven exam whose actual base is the current HEAD; every
+ * other combination is explained and skipped instead of rehearsing the wrong
+ * commit. Failures surface as StageFailureError and are attributed to the
+ * workflows stage (the caller's currentStage is still "workflows").
+ */
+async function runExamPrecheck(args: {
+  readonly repoPath: string;
+  readonly logger: E2ELogger;
+  readonly limits: Limits;
+  readonly host: HostPreflight;
+  readonly project: ProjectDetection;
+  readonly declared: DeclaredAgentResolution;
+  /** A custom prepare stage does not declare its base commit, so HEAD may not be the run base. */
+  readonly customPrepare: boolean;
+  readonly precheckBaseSha?: string;
+  readonly injections?: readonly InjectionSpec[];
+}): Promise<void> {
+  const { declared, logger, repoPath } = args;
+  // 预检只对"自驱动考卷 + 实际 base 就是 HEAD"成立：
+  //  - 声明式考卷（CTest/TestSpec）不走自驱动执行器，需另做预演路径；
+  //  - prepare 若按配置的 baseSha 建基线（reuse 模式），HEAD 未必是它要用的
+  //    提交——调用方通过 precheckBaseSha 显式声明 base，与 HEAD 一致才彩排。
+  const selfDriven = declared.testResolution.workflow === null;
+  const head = resolveHead(repoPath);
+  // 修复轮与配置 reuse 会显式给出 base；自定义 prepare 没有声明 base
+  // 时无法判断 HEAD 是否正确，保守跳过而不是彩排错的提交。
+  const precheckBase = args.precheckBaseSha ?? (args.customPrepare ? null : head);
+  if (!selfDriven || precheckBase === null || precheckBase !== head) {
+    logger.warn("exam precheck skipped", {
+      reason: !selfDriven
+        ? "declarative exam (not self-driven)"
+        : precheckBase === null
+          ? "custom prepare stage does not declare its base commit"
+          : "the run base differs from the current HEAD",
+      base: precheckBase ?? "unknown",
+      head,
+    });
+    return;
+  }
+  logger.phase("EXAM_PRECHECK");
+  await precheckDeclaredExam({
+    repoPath,
+    host: args.host,
+    project: args.project,
+    limits: args.limits,
+    logger,
+    // 与声明集一一对应：归因与修复简报都按声明的 build id 定位。
+    builds: declared.buildResolutions.map((resolution, index) => ({
+      id: declared.declaredSet.builds[index]?.id ?? resolution.manifest.id,
+      resolution,
+    })),
     test: declared.testResolution,
-    declaredSet: declared.declaredSet,
-    declaredBuilds: declared.buildResolutions,
-    materials: declared.materials,
-    injectedFiles: input.injectedFiles,
-    patch: {
-      branch: input.patch.branch,
-      commit_sha: input.patch.commit_sha,
-      changed_files: [...input.patch.changed_files],
-      summary: input.patch.summary,
-    },
-    limits: ctx.limits,
-    ...(ctx.knownEnvironmentPatterns !== undefined
-      ? { knownEnvironmentPatterns: ctx.knownEnvironmentPatterns }
-      : {}),
-  };
-}
-
-/**
- * The reason recorded for the ABORTED transition. The orchestrator stores it in
- * the session history; the run journal is written from it in the finally block,
- * so an abort that never goes through a logger call still explains itself.
- */
-function abortReason(store: SessionStore): string | null {
-  for (let index = store.history.length - 1; index >= 0; index -= 1) {
-    const entry = store.history[index];
-    if (entry?.to === "ABORTED") {
-      return entry.note.trim().length > 0 ? entry.note.trim() : null;
-    }
-  }
-  return null;
-}
-
-/**
- * Abort the run and persist its structured attribution. The reason is journaled
- * once, from the store, in the finally block; the typed fields land in
- * artifacts/failure-report.json and the run dir's failure-report.json.
- */
-function abort(
-  orch: Orchestrator,
-  ctx: StageContext,
-  stage: StageName,
-  reason: string,
-  attribution?: StageFailureAttribution,
-): void {
-  orch.abort(reason);
-  persistFailureReport(ctx, stage, reason, {
-    category: attribution?.category ?? "internal",
-    component: attribution?.component ?? "stage-flow",
-    retryable: attribution?.retryable ?? false,
-    detail: attribution?.detail ?? {},
+    // 与真实验证同等的输入面：辅助材料与 --inject 文件一并落地，
+    // 否则读材料的考卷会在预检里误报 ENOENT。
+    ...(declared.materials.length > 0 ? { materials: declared.materials } : {}),
+    ...(args.injections !== undefined && args.injections.length > 0 ? { injections: args.injections } : {}),
   });
 }
 
-/** Validate + durably store one failure attribution (session + run dir). */
-function persistFailureReport(
-  ctx: StageContext,
-  stage: StageName,
-  reason: string,
-  attribution: StageFailureAttribution,
-): FailureReport {
-  const report = ctx.store.saveFailureReport({
-    kind: "failure-report",
-    version: 1,
-    stage,
-    category: attribution.category,
-    component: attribution.component,
-    reason,
-    retryable: attribution.retryable ?? false,
-    detail: attribution.detail ?? {},
-    at: now(),
-  });
-  ctx.logger.error("stage failure attributed", {
-    stage: report.stage,
-    category: report.category,
-    component: report.component,
-    retryable: report.retryable,
-    reason: report.reason,
-  });
-  ctx.logger.artifact("failure-report.json", report);
-  return report;
-}
-
 /**
- * Derive the attribution of an abort that the verification pipeline performed
- * directly on the store: prefer the attribution recorded at the exact abort
- * site; the legacy nullness heuristic only covers outcomes that predate it.
+ * Copy judge material into both worktrees after the candidate commit. Returns
+ * the injected path→hash map the verify stage reports as its pinned inputs;
+ * the artifact and per-report log lines keep their original order.
  */
-function verificationAbortAttribution(
-  v: WorkflowVerificationOutcome,
-): StageFailureAttribution {
-  if (v.abortAttribution !== undefined) {
-    return v.abortAttribution;
-  }
-  if (v.baselineBuild !== null && v.baselineBuild.status !== "pass") {
-    return {
-      category: "build",
-      component: "build-workflow:baseline",
-      retryable: true,
-      detail: { status: v.baselineBuild.status, failure: v.baselineBuild.failure },
-    };
-  }
-  if (v.candidateBuild !== null && v.candidateBuild.status !== "pass") {
-    return {
-      category: "build",
-      component: "build-workflow:candidate",
-      retryable: true,
-      detail: { status: v.candidateBuild.status, failure: v.candidateBuild.failure },
-    };
-  }
-  if (v.baseline === null) {
-    return { category: "test", component: "test-workflow:baseline", retryable: true, detail: {} };
-  }
-  if (v.candidate === null) {
-    return { category: "test", component: "test-workflow:candidate", retryable: true, detail: {} };
-  }
-  return {
-    category: "internal",
-    component: "workflow-verification",
-    retryable: false,
-    detail: { state: v.state },
-  };
-}
-
-function result(
-  store: SessionStore,
+function injectJudgeMaterial(
+  worktrees: WorktreePair,
+  injections: readonly InjectionSpec[] | undefined,
   logger: E2ELogger,
-  declared: DeclaredAgentResolution | null,
-  verification: WorkflowVerificationOutcome | null,
-  refactorSummary: string,
-  refactorDialogueId: string | null,
-  workflowsDialogueId: string | null,
-  measuredPatch: PatchFacts | null,
-  provenance: StageProvenance,
-): Omit<StageFlowResult, "report"> {
+): Map<string, IntegrityInput> {
+  const injectedFiles = new Map<string, IntegrityInput>();
+  if (injections === undefined || injections.length === 0) return injectedFiles;
+  const reports = applyInjections(
+    [worktrees.baselineDir, worktrees.candidateDir],
+    injections,
+  );
+  logger.artifact("injections.json", { injections: reports });
+  for (const report of reports) {
+    for (const file of report.files) injectedFiles.set(file.path, { path: file.path, sha256: file.sha256 });
+    logger.info("judge material injected", {
+      source: report.source,
+      dest: report.dest,
+      worktree: report.worktree,
+      files: report.files.length,
+      pre_existing: report.preExisting.length,
+    });
+  }
+  return injectedFiles;
+}
+
+interface ResultState {
+  readonly store: SessionStore;
+  readonly logger: E2ELogger;
+  readonly declared: DeclaredAgentResolution | null;
+  readonly verification: WorkflowVerificationOutcome | null;
+  readonly refactorSummary: string;
+  readonly refactorDialogueId: string | null;
+  readonly workflowsDialogueId: string | null;
+  readonly measuredPatch: PatchFacts | null;
+  readonly provenance: StageProvenance;
+}
+
+function result(state: ResultState): Omit<StageFlowResult, "report"> {
+  const { store, logger } = state;
   // Read the attribution back from the store instead of threading it through
   // locals: abort() persists synchronously, and this stays correct even for
   // aborts performed inside the verification pipeline.
@@ -1055,13 +961,13 @@ function result(
   return {
     store,
     state: store.state,
-    refactorSummary,
-    refactorDialogueId,
-    workflowsDialogueId,
-    patch: measuredPatch,
-    declared,
-    verification,
-    provenance,
+    refactorSummary: state.refactorSummary,
+    refactorDialogueId: state.refactorDialogueId,
+    workflowsDialogueId: state.workflowsDialogueId,
+    patch: state.measuredPatch,
+    declared: state.declared,
+    verification: state.verification,
+    provenance: state.provenance,
     failure,
     logDir: logger.runDir,
   };
@@ -1080,104 +986,6 @@ async function measureStage<T>(logger: E2ELogger, name: RunStage, action: () => 
 /** First non-empty line of a stage summary, used as the commit subject. */
 function firstSummaryLine(summary: string): string | null {
   return summary.split(/\r?\n/).find((line) => line.trim().length > 0) ?? null;
-}
-
-/**
- * Stage checkpoints — the resume bookkeeping.
- *
- * After the workflows and refactor stages complete, their host-measured facts
- * are written to <sessionDir>/stage-checkpoints.json. A resume run
- * (stage-resume.ts) reuses a checkpoint only when every fact it references is
- * still verifiable on disk (workflow sources exist, branch exists, repo HEAD
- * unchanged); otherwise the stage simply re-runs. Fail-closed: an unreadable
- * or malformed checkpoint file is treated as absent, never as reusable.
- */
-
-export interface StageCheckpoint {
-  readonly stage: "workflows" | "refactor";
-  readonly at: string;
-  readonly data: Record<string, unknown>;
-}
-
-const CheckpointEntry = z.object({
-  stage: z.enum(["workflows", "refactor"]),
-  at: z.string(),
-  data: z.record(z.unknown()),
-});
-const CheckpointFile = z.object({
-  version: z.literal(1),
-  session_id: z.string().min(1),
-  checkpoints: z.array(CheckpointEntry),
-});
-
-/** Persist (rewrite) the checkpoint file for a session. */
-export function saveStageCheckpoints(store: SessionStore, checkpoints: readonly StageCheckpoint[]): void {
-  const file = {
-    version: 1,
-    session_id: store.id,
-    checkpoints: checkpoints.map((c) => ({ stage: c.stage, at: c.at, data: c.data })),
-  };
-  CheckpointFile.parse(file);
-  writeFileSync(join(store.sessionDir, "stage-checkpoints.json"), JSON.stringify(file, null, 2) + "\n");
-}
-
-/**
- * Load a session's checkpoints. Returns them with a diagnostic; a missing file
- * yields an empty list, a malformed one yields an empty list PLUS an error —
- * the caller decides (resume must not reuse, but may still report why).
- */
-export function loadStageCheckpoints(
-  sessionDir: string,
-): { checkpoints: StageCheckpoint[]; error: string | null } {
-  const path = join(sessionDir, "stage-checkpoints.json");
-  if (!existsSync(path)) return { checkpoints: [], error: null };
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(path, "utf8"));
-  } catch (error) {
-    return { checkpoints: [], error: `unreadable stage-checkpoints.json: ${errorMessage(error)}` };
-  }
-  const parsed = CheckpointFile.safeParse(raw);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    return { checkpoints: [], error: `malformed stage-checkpoints.json: ${issue?.message ?? "schema mismatch"}` };
-  }
-  return {
-    checkpoints: parsed.data.checkpoints.map((c) => ({ stage: c.stage, at: c.at, data: c.data })),
-    error: null,
-  };
-}
-
-/**
- * Checkpoint payload of a completed workflows stage. Paths are relative to
- * `entry_root` (the root the stage resolved its sources against — usually the
- * repository, but a caller may point it elsewhere), so a resume can re-resolve
- * them without mistaking an external source for a boundary escape.
- */
-function workflowsCheckpointData(
-  repoPath: string,
-  outcome: WorkflowsOutcome,
-): Record<string, unknown> {
-  const declared = outcome.declared;
-  const entryRoot = outcome.entryRoot ?? repoPath;
-  return {
-    entry_root: entryRoot.split("\\").join("/"),
-    test_entry: relative(entryRoot, declared.testResolution.entry).split("\\").join("/"),
-    // The exam source hash is the reuse guard: a repair round may reuse the
-    // baseline observations only while this hash (plus the builds' hashes and
-    // the repo HEAD) is unchanged.
-    test_source_hash: declared.testResolution.sourceHash,
-    ...(outcome.dialogueId !== undefined ? { dialogue_id: outcome.dialogueId } : {}),
-    workflow_id: declared.workflowId,
-    workflow_revision: declared.workflowRevision,
-    builds: declared.declaredSet.builds.map((b) => ({
-      id: b.id,
-      entry: relative(entryRoot, join(repoPath, b.entry)).split("\\").join("/"),
-      source_hash: b.source_hash,
-      run_local: b.run_local,
-      materials: b.materials ?? [],
-    })),
-  };
 }
 
 function now(): string {
@@ -1214,138 +1022,4 @@ function gitIn(dir: string, args: string[]): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-/** Hash the actual pinned declaration rather than only its source locations. */
-function declaredSetHash(builds: DeclaredBuildSetValue["builds"]): string {
-  return createHash("sha256").update(JSON.stringify(builds), "utf8").digest("hex");
-}
-
-/** Test workflow-resolution artifact (declared mode, no single build ref). */
-function declaredResolutionArtifact(declared: DeclaredAgentResolution): WorkflowResolution {
-  return {
-    kind: "workflow-resolution",
-    version: 1,
-    workflow_kind: "test",
-    mode: "declared",
-    workflow_id: declared.workflowId,
-    workflow_revision: declared.workflowRevision,
-    build_workflow: null,
-    entry_root: "workspace",
-    root_path: declared.testResolution.entry,
-    entry: relative(declared.testResolution.entry, declared.testResolution.entry).length === 0
-      ? "test-workflow"
-      : declared.testResolution.entry,
-    source_hash: declared.testResolution.sourceHash,
-    candidate_entries: [],
-    reason: "declared test workflow",
-  };
-}
-
-/** Promote run-local build workflows to the library after an accepted run. */
-async function promoteRunLocalBuilds(
-  declared: DeclaredAgentResolution | null,
-  repoRoot: string,
-  logger: E2ELogger,
-): Promise<void> {
-  if (declared === null) return;
-  const existingAliases = loadAliases(repoRoot).aliases;
-  for (const build of declared.declaredSet.builds) {
-    if (!build.run_local) continue;
-    if ((build.materials?.length ?? 0) > 0) {
-      logger.info(`keeping build '${build.id}' run-local: task-specific verification materials are not promoted`);
-      continue;
-    }
-    if (existingAliases[build.id] !== undefined) continue; // already promoted
-    const entry = join(repoRoot, build.entry);
-    if (!existsSync(entry)) {
-      logger.warn(`run-local build source missing, skip promotion: ${build.entry}`);
-      continue;
-    }
-    try {
-      const description = readDescriptionSidecar(entry);
-      const result = await curateBuildWorkflow({
-        repoRoot,
-        entry,
-        runLocalId: build.id,
-        description,
-      });
-      logger.info(`promoted run-local build '${build.id}' -> '${result.libraryId}'`, {
-        library_id: result.libraryId,
-        revision: result.revision,
-      });
-    } catch (error) {
-      logger.warn(`promotion failed for '${build.id}': ${errorMessage(error)}`);
-    }
-  }
-}
-
-function readDescriptionSidecar(entry: string): string {
-  try {
-    const parsed = JSON.parse(readFileSync(`${entry}.description.json`, "utf8")) as {
-      description?: string;
-    };
-    return parsed.description ?? "";
-  } catch {
-    return "";
-  }
-}
-
-/**
- * Host-constructed default proposal artifacts. In the declared-mode flow the
- * behavior contract, dependency list and test spec are decided inside the AI
- * sessions (test workflow declares expectations; the build/test workflows
- * self-drive). The state machine still requires these artifacts to advance
- * INIT → CONTRACT_READY → DEPENDENCY_READY → TESTS_READY, so the
- * host submits minimal, semantically-neutral placeholders that carry no
- * verification meaning — the real gate is the DeclaredBuildSet + expectation
- * diff that follows.
- */
-function defaultContract(): BehaviorContract {
-  const ignore = { mode: "ignore" as const };
-  return {
-    kind: "behavior-contract",
-    version: 1,
-    channels: {
-      exit_code: ignore,
-      signals: ignore,
-      stdout: ignore,
-      stderr: ignore,
-      filesystem: ignore,
-    },
-    allowed_change: { internal_structure: true, execution_time: true },
-    notes: ["host-derived placeholder: expectations are declared by the test workflow"],
-  };
-}
-
-function defaultDeps(): DependencyManifest {
-  return {
-    kind: "dependency-manifest",
-    version: 1,
-    dependencies: [
-      {
-        name: "none-declared",
-        kind: "time",
-        strategy: "reject",
-        evidence: [],
-        notes: "host-derived placeholder: no static dependency analysis in declared mode",
-      },
-    ],
-  };
-}
-
-function defaultTests(): TestSpec {
-  return {
-    kind: "test-spec",
-    version: 1,
-    cases: [
-      {
-        id: "self-driven",
-        kind: "differential",
-        argv: [],
-        stdin: "",
-        fixtures: [],
-      },
-    ],
-  };
 }

@@ -548,7 +548,7 @@ function evidencePath(report: RunReport, path: string): string {
 function shellQuote(text: string): string {
   return process.platform === "win32" ? `'${text.replaceAll("'", "''")}'` : `'${text.replaceAll("'", "'\\''")}'`;
 }
-function preview(value: unknown, max = 1024): string {
+export function preview(value: unknown, max = 1024): string {
   const text = typeof value === "string" ? value : JSON.stringify(value) ?? "未提供";
   const chars = Array.from(text);
   return chars.length > max ? `${chars.slice(0, max).join("")}…（已截断，完整值见证据）` : text;

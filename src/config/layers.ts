@@ -45,6 +45,8 @@ export interface LayeredConfigSpec<TContext, T> {
   readonly paths: (context: TContext) => readonly string[];
   /** Parse one scalar override value; throws a domain-worded error. */
   readonly parseValue: (text: string, raw: string) => unknown;
+  /** A mode switch can introduce fields absent from the previous layer. */
+  readonly overrideKeys?: (parent: string, node: Readonly<Record<string, unknown>>) => string[] | undefined;
 }
 
 export interface ResolvedLayeredConfig<T> {
@@ -153,11 +155,11 @@ function applyOverride<C, T>(
   }
   const path = raw.slice(0, separator).trim().split(".").filter((part) => part.length > 0);
   const value = spec.parseValue(raw.slice(separator + 1).trim(), raw);
-  return setPath(spec.overrideNoun, config, path, value, []);
+  return setPath(spec, config, path, value, []);
 }
 
-function setPath(
-  noun: string,
+function setPath<C, T>(
+  spec: LayeredConfigSpec<C, T>,
   node: unknown,
   path: readonly string[],
   value: unknown,
@@ -165,16 +167,19 @@ function setPath(
 ): unknown {
   const [head, ...rest] = path;
   if (head === undefined) return value;
+  const noun = spec.overrideNoun;
+  const parent = seen.join(".");
   if (!isPlainObject(node)) {
-    throw new Error(`${noun} override path '${seen.join(".")}' is not an object`);
+    throw new Error(`${noun} override path '${parent}' is not an object`);
   }
-  if (!(head in node)) {
+  const keys = spec.overrideKeys?.(parent, node) ?? Object.keys(node);
+  if (!keys.includes(head)) {
     throw new Error(
       `unknown ${noun} override '${[...seen, head].join(".")}' ` +
-        `(expected one of: ${Object.keys(node).sort().join(", ")})`,
+        `(expected one of: ${keys.sort().join(", ")})`,
     );
   }
-  return { ...node, [head]: setPath(noun, node[head], rest, value, [...seen, head]) };
+  return { ...node, [head]: setPath(spec, node[head], rest, value, [...seen, head]) };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
